@@ -6,8 +6,8 @@ use std::time::Duration;
 use tracing::{debug, info, warn};
 
 use crate::models::{
-    ChatGetPermalinkResponse, ConversationInfoResponse, ConversationsHistoryResponse,
-    ConversationsListResponse, ConversationsMembersResponse, SlackFile, UsersListResponse,
+    ChatGetPermalinkResponse, ConversationsHistoryResponse, ConversationsListResponse,
+    ConversationsMembersResponse, SlackFile, UsersListResponse,
 };
 
 const DEFAULT_SLACK_API_BASE: &str = "https://slack.com/api";
@@ -125,13 +125,13 @@ impl SlackClient {
             .await
     }
 
-    pub async fn list_conversations(
+    pub async fn list_joined_channels(
         &self,
         token: &str,
         cursor: Option<&str>,
     ) -> Result<ConversationsListResponse> {
         let mut url = format!(
-            "{}/conversations.list?types=public_channel,private_channel,mpim,im&limit=200",
+            "{}/users.conversations?types=public_channel,private_channel&limit=200",
             self.base_url
         );
 
@@ -143,7 +143,7 @@ impl SlackClient {
 
         if !response.ok {
             return Err(anyhow!(
-                "conversations.list failed: {}",
+                "users.conversations failed: {}",
                 response.error.unwrap_or("Unknown error".to_string())
             ));
         }
@@ -225,46 +225,6 @@ impl SlackClient {
         Ok(response)
     }
 
-    pub async fn join_conversation(&self, token: &str, channel_id: &str) -> Result<()> {
-        let url = format!("{}/conversations.join", self.base_url);
-        let payload = serde_json::json!({ "channel": channel_id });
-
-        self.rate_limiter
-            .execute_with_retry(|| async {
-                let response = self
-                    .client
-                    .post(&url)
-                    .header("Authorization", format!("Bearer {}", token))
-                    .header("Content-Type", "application/json")
-                    .json(&payload)
-                    .send()
-                    .await
-                    .map_err(|e| RetryableError::Transient(e.into()))?;
-
-                if response.status() == reqwest::StatusCode::TOO_MANY_REQUESTS {
-                    return Err(RetryableError::RateLimited {
-                        retry_after: Self::extract_retry_after(&response),
-                        message: "Slack API rate limited: conversations.join".to_string(),
-                    });
-                }
-
-                let body: serde_json::Value = response
-                    .json()
-                    .await
-                    .map_err(|e| RetryableError::Transient(e.into()))?;
-                if body.get("ok") == Some(&serde_json::Value::Bool(true)) {
-                    Ok(())
-                } else {
-                    let err = body["error"].as_str().unwrap_or("Unknown error");
-                    Err(RetryableError::Permanent(anyhow!(
-                        "conversations.join failed: {}",
-                        err
-                    )))
-                }
-            })
-            .await
-    }
-
     pub async fn list_users(&self, token: &str, cursor: Option<&str>) -> Result<UsersListResponse> {
         let mut url = format!("{}/users.list?limit=200", self.base_url);
 
@@ -283,28 +243,6 @@ impl SlackClient {
 
         info!("Found {} users", response.members.len());
         Ok(response)
-    }
-
-    pub async fn get_conversation_info(
-        &self,
-        token: &str,
-        channel_id: &str,
-    ) -> Result<crate::models::SlackChannel> {
-        let url = format!(
-            "{}/conversations.info?channel={}",
-            self.base_url, channel_id
-        );
-
-        let response: ConversationInfoResponse = self.make_request(&url, token).await?;
-
-        if !response.ok {
-            return Err(anyhow!(
-                "conversations.info failed: {}",
-                response.error.unwrap_or("Unknown error".to_string())
-            ));
-        }
-
-        Ok(response.channel)
     }
 
     pub async fn get_permalink(

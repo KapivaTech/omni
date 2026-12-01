@@ -123,7 +123,7 @@ impl SlackConnectorTestFixture {
         .bind(shared::models::SourceType::Slack)
         .bind(true)
         .bind(user_id)
-        .bind(serde_json::json!({}))
+        .bind(serde_json::json!({ "channel_ids": ["C001", "C002"] }))
         .bind("org")
         .execute(self.pool())
         .await?;

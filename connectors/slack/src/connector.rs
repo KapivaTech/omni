@@ -4,13 +4,12 @@ use omni_connector_sdk::{
     Connector, SearchOperator, ServiceCredential, Source, SourceType, SyncContext,
     SyncRequestValidationError, SyncType,
 };
-use serde_json::Value as JsonValue;
 use std::result::Result as StdResult;
 use std::sync::Arc;
 use std::time::Duration;
 use tracing::{info, warn};
 
-use crate::models::{SlackConnectorState, SlackCredentials};
+use crate::models::{SlackConfig, SlackConnectorState, SlackCredentials};
 use crate::socket::SocketModeManager;
 use crate::sync::SyncManager;
 
@@ -79,7 +78,7 @@ impl SlackConnector {
 
 #[async_trait]
 impl Connector for SlackConnector {
-    type Config = JsonValue;
+    type Config = SlackConfig;
     type Credentials = SlackCredentials;
     type State = SlackConnectorState;
 
@@ -196,7 +195,8 @@ mod tests {
         Source {
             id: "source-1".to_string(),
             name: "Slack".to_string(),
-            source_type: SourceType::Slack,
+            source_type: "slack".to_string(),
+            integration_type: omni_connector_sdk::IntegrationType::Connector,
             config: json!({}),
             is_active: true,
             is_deleted: false,
