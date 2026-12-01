@@ -4,7 +4,7 @@ use omni_connector_sdk::{
 };
 use serde::{Deserialize, Serialize};
 use serde_json::json;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use time::OffsetDateTime;
 
 // ============================================================================
@@ -15,6 +15,13 @@ use time::OffsetDateTime;
 pub struct SlackConnectorState {
     #[serde(default)]
     pub channel_timestamps: HashMap<String, String>,
+}
+
+/// Only explicitly listed channels the bot already belongs to may be synced.
+#[derive(Debug, Default, Deserialize)]
+pub struct SlackConfig {
+    #[serde(default)]
+    pub channel_ids: BTreeSet<String>,
 }
 
 // ============================================================================
@@ -60,57 +67,35 @@ impl SlackUser {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SlackChannel {
     pub id: String,
-    /// Public/private channels and group DMs (mpim) have a name. IMs (1:1 DMs)
-    /// don't — for those we synthesize one at sync time using the partner's
-    /// user_id (see `SlackChannel::display_name`).
     #[serde(default)]
     pub name: String,
     #[serde(rename = "is_channel", default)]
     pub is_public: bool,
     #[serde(default)]
     pub is_private: bool,
-    /// 1:1 direct message. Has no `name`; the partner's user_id is in `user`.
     #[serde(default)]
     pub is_im: bool,
-    /// Group DM (multi-person direct message). Has a synthetic name set by
-    /// Slack like `mpdm-alice--bob--charlie-1`.
-    #[serde(default)]
-    pub is_mpim: bool,
-    /// True when the bot is a member of the channel. IMs/MPIMs the bot is part
-    /// of don't expose this field; default-false is fine because we treat IMs
-    /// and MPIMs as implicitly joined.
-    #[serde(default)]
-    pub is_member: bool,
-    pub num_members: Option<i32>,
-    /// For IMs, the user_id of the other party.
-    #[serde(default)]
-    pub user: Option<String>,
+    // A legacy private channel and an MPIM can both report is_private. Only
+    // accept channels when Slack explicitly identifies them as not an MPIM.
+    pub is_mpim: Option<bool>,
+    // users.conversations establishes membership and usually omits is_member.
+    pub is_member: Option<bool>,
 }
 
 impl SlackChannel {
-    /// A name suitable for display/indexing. For IMs (which Slack doesn't name)
-    /// we synthesize one from the partner's user_id. The id is included so the
-    /// name is unique even if user_id resolution fails.
     pub fn display_name(&self) -> String {
         if !self.name.is_empty() {
             return self.name.clone();
-        }
-        if self.is_im {
-            return self
-                .user
-                .as_deref()
-                .map(|u| format!("dm-{}", u))
-                .unwrap_or_else(|| format!("dm-{}", self.id));
         }
         // Fall back to the channel id so docs always have a non-empty name.
         self.id.clone()
     }
 
-    /// Should we try to auto-join this conversation? Only relevant for public
-    /// channels — the bot is implicitly a member of IMs/MPIMs it's a part of,
-    /// and private channels require an invite.
-    pub fn requires_join(&self) -> bool {
-        !self.is_member && !self.is_private && !self.is_im && !self.is_mpim
+    pub(crate) fn is_indexable_channel(&self) -> bool {
+        (self.is_public || self.is_private)
+            && !self.is_im
+            && self.is_mpim == Some(false)
+            && self.is_member != Some(false)
     }
 }
 
@@ -151,13 +136,6 @@ pub struct ConversationsListResponse {
     pub ok: bool,
     pub channels: Vec<SlackChannel>,
     pub response_metadata: Option<ResponseMetadata>,
-    pub error: Option<String>,
-}
-
-#[derive(Debug, Serialize, Deserialize)]
-pub struct ConversationInfoResponse {
-    pub ok: bool,
-    pub channel: SlackChannel,
     pub error: Option<String>,
 }
 

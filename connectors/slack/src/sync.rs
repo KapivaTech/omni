@@ -9,11 +9,11 @@ use std::sync::Arc;
 use std::sync::atomic::AtomicBool;
 use tracing::{debug, error, info, warn};
 
-use crate::auth::AuthManager;
+use crate::auth::{AuthManager, SlackBotCredentials};
 use crate::client::SlackClient;
 use crate::content::ContentProcessor;
 use crate::models::{
-    MessageGroup, SlackChannel, SlackConnectorState, SlackCredentials, SlackMessage,
+    MessageGroup, SlackChannel, SlackConfig, SlackConnectorState, SlackCredentials, SlackMessage,
 };
 
 /// Group identifier for a Slack channel — emitted via `GroupMembershipSync`
@@ -149,12 +149,26 @@ impl SyncManager {
         }
     }
 
+    async fn bot_credentials(&self, creds: ServiceCredential) -> Result<SlackBotCredentials> {
+        if creds.provider != ServiceProvider::Slack {
+            return Err(anyhow!(
+                "Expected Slack credentials, found {:?}",
+                creds.provider
+            ));
+        }
+        let slack_creds: SlackCredentials =
+            serde_json::from_value(creds.credentials).context("Failed to decode Slack credentials")?;
+        let mut bot_creds = self.auth_manager.validate_bot_token(&slack_creds.bot_token).await?;
+        self.auth_manager.ensure_valid_credentials(&mut bot_creds).await?;
+        Ok(bot_creds)
+    }
+
     /// SDK trait entrypoint. The SDK has already fetched the source, credentials,
     /// and persisted state, validated their shapes, and provided a `SyncContext`
     /// whose cancellation flag is flipped by the SDK's `/cancel` handler.
     pub async fn run_sync(
         &self,
-        _source: Source,
+        source: Source,
         creds: ServiceCredential,
         state: Option<SlackConnectorState>,
         ctx: SyncContext,
@@ -167,31 +181,23 @@ impl SyncManager {
             source_id, sync_run_id
         );
 
-        if creds.provider != ServiceProvider::Slack {
-            return Err(anyhow!(
-                "Expected Slack credentials, found {:?}",
-                creds.provider
-            ));
-        }
-        let slack_creds: SlackCredentials = serde_json::from_value(creds.credentials)
-            .map_err(|e| anyhow!("Failed to decode Slack credentials: {}", e))?;
-
-        let mut bot_creds = self
-            .auth_manager
-            .validate_bot_token(&slack_creds.bot_token)
-            .await?;
-        self.auth_manager
-            .ensure_valid_credentials(&mut bot_creds)
-            .await?;
+        let config: SlackConfig = serde_json::from_value(source.config)?;
 
         let mut connector_state = state.unwrap_or_default();
         let is_full_sync = ctx.sync_mode() == SyncType::Full;
+        connector_state.channel_timestamps.retain(|id, _| config.channel_ids.contains(id));
+        if config.channel_ids.is_empty() {
+            ctx.save_checkpoint(serde_json::to_value(&connector_state)?).await?;
+            ctx.complete().await?;
+            return Ok(());
+        }
 
+        let bot_creds = self.bot_credentials(creds).await?;
+        let channels = self.fetch_allowed_channels(&bot_creds.bot_token, config.channel_ids).await?;
         let mut content_processor = ContentProcessor::new();
-        self.fetch_all_users(&bot_creds.bot_token, &mut content_processor)
-            .await?;
-
-        let channels = self.fetch_all_channels(&bot_creds.bot_token).await?;
+        if !channels.is_empty() {
+            self.fetch_all_users(&bot_creds.bot_token, &mut content_processor).await?;
+        }
 
         let mut processed_channels = 0;
         let mut total_message_groups = 0;
@@ -210,29 +216,6 @@ impl SyncManager {
                     .await?;
                 ctx.cancel().await?;
                 return Ok(());
-            }
-
-            // IMs/MPIMs are implicitly joined; only public channels can be
-            // auto-joined. Private channels require an external invite.
-            if !channel.is_member && !channel.is_im && !channel.is_mpim {
-                if channel.is_private {
-                    debug!(
-                        "Skipping private channel {} - bot must be invited",
-                        channel.display_name()
-                    );
-                    continue;
-                }
-                if channel.requires_join() {
-                    info!("Auto-joining public channel: {}", channel.display_name());
-                    if let Err(e) = self
-                        .slack_client
-                        .join_conversation(&bot_creds.bot_token, &channel.id)
-                        .await
-                    {
-                        warn!("Failed to join channel {}: {}", channel.display_name(), e);
-                        continue;
-                    }
-                }
             }
 
             let last_ts = if is_full_sync {
@@ -321,11 +304,35 @@ impl SyncManager {
         Ok(())
     }
 
+    /// Debounced events can outlive a config edit. Resolve the *current*
+    /// allowlist and membership before opening a run or reading any messages.
+    async fn realtime_channel(
+        &self,
+        source_id: &str,
+        channel_id: &str,
+    ) -> Result<Option<(SlackBotCredentials, SlackChannel)>> {
+        let source = self.sdk_client.get_source(source_id).await?;
+        if !source.is_active || source.is_deleted {
+            return Ok(None);
+        }
+        let mut config: SlackConfig = serde_json::from_value(source.config)?;
+        config.channel_ids.retain(|id| id == channel_id);
+        if config.channel_ids.is_empty() {
+            return Ok(None);
+        }
+        let creds = self.bot_credentials(self.sdk_client.get_credentials(source_id).await?).await?;
+        let mut channels = self.fetch_allowed_channels(&creds.bot_token, config.channel_ids).await?;
+        Ok(channels.pop().map(|channel| (creds, channel)))
+    }
+
     /// Realtime path: invoked by Socket Mode after a debounce window expires
     /// for `channel_id`. There is no inbound `/sync` HTTP request, so we
     /// create our own sync run and `SyncContext` from the manager's
     /// `SdkClient` and then reuse the same per-channel sync helper.
     pub async fn sync_realtime_event(&self, source_id: &str, channel_id: &str) -> Result<()> {
+        let Some((bot_creds, channel)) = self.realtime_channel(source_id, channel_id).await? else {
+            return Ok(());
+        };
         info!(source_id, channel_id, "Starting realtime sync for channel");
 
         let sync_run_id = self
@@ -344,40 +351,12 @@ impl SyncManager {
         );
 
         let result: Result<()> = async {
-            let creds = self
-                .sdk_client
-                .get_credentials(source_id)
-                .await
-                .context("Failed to fetch credentials for realtime sync")?;
-            if creds.provider != ServiceProvider::Slack {
-                return Err(anyhow!(
-                    "Expected Slack credentials for source {}, found {:?}",
-                    source_id,
-                    creds.provider
-                ));
-            }
-            let slack_creds: SlackCredentials = serde_json::from_value(creds.credentials)
-                .map_err(|e| anyhow!("Failed to decode Slack credentials: {}", e))?;
-
-            let mut bot_creds = self
-                .auth_manager
-                .validate_bot_token(&slack_creds.bot_token)
-                .await?;
-            self.auth_manager
-                .ensure_valid_credentials(&mut bot_creds)
-                .await?;
-
             let mut connector_state: SlackConnectorState = self
                 .sdk_client
                 .get_checkpoint(source_id)
                 .await?
                 .and_then(|state| serde_json::from_value(state).ok())
                 .unwrap_or_default();
-
-            let channel = self
-                .slack_client
-                .get_conversation_info(&bot_creds.bot_token, channel_id)
-                .await?;
 
             let mut content_processor = ContentProcessor::new();
             self.fetch_all_users(&bot_creds.bot_token, &mut content_processor)
@@ -444,6 +423,9 @@ impl SyncManager {
         message_ts: &str,
         thread_ts: Option<&str>,
     ) -> Result<()> {
+        let Some((bot_creds, channel)) = self.realtime_channel(source_id, channel_id).await? else {
+            return Ok(());
+        };
         info!(
             source_id,
             channel_id, message_ts, thread_ts, "Starting realtime Slack message repair"
@@ -465,34 +447,6 @@ impl SyncManager {
         );
 
         let result: Result<()> = async {
-            let creds = self
-                .sdk_client
-                .get_credentials(source_id)
-                .await
-                .context("Failed to fetch credentials for realtime sync")?;
-            if creds.provider != ServiceProvider::Slack {
-                return Err(anyhow!(
-                    "Expected Slack credentials for source {}, found {:?}",
-                    source_id,
-                    creds.provider
-                ));
-            }
-            let slack_creds: SlackCredentials = serde_json::from_value(creds.credentials)
-                .map_err(|e| anyhow!("Failed to decode Slack credentials: {}", e))?;
-
-            let mut bot_creds = self
-                .auth_manager
-                .validate_bot_token(&slack_creds.bot_token)
-                .await?;
-            self.auth_manager
-                .ensure_valid_credentials(&mut bot_creds)
-                .await?;
-
-            let channel = self
-                .slack_client
-                .get_conversation_info(&bot_creds.bot_token, channel_id)
-                .await?;
-
             let mut content_processor = ContentProcessor::new();
             self.fetch_all_users(&bot_creds.bot_token, &mut content_processor)
                 .await?;
@@ -591,28 +545,34 @@ impl SyncManager {
         Ok(())
     }
 
-    async fn fetch_all_channels(&self, token: &str) -> Result<Vec<SlackChannel>> {
+    async fn fetch_allowed_channels(
+        &self,
+        token: &str,
+        mut channel_ids: BTreeSet<String>,
+    ) -> Result<Vec<SlackChannel>> {
         let mut cursor = None;
-        let mut all_channels = Vec::new();
+        let mut channels = Vec::new();
 
         loop {
             let response = self
                 .slack_client
-                .list_conversations(token, cursor.as_deref())
+                .list_joined_channels(token, cursor.as_deref())
                 .await?;
-            all_channels.extend(response.channels);
+            channels.extend(response.channels.into_iter().filter(|channel| {
+                channel.is_indexable_channel() && channel_ids.remove(&channel.id)
+            }));
 
             cursor = response
                 .response_metadata
                 .and_then(|meta| meta.next_cursor)
                 .filter(|c| !c.is_empty());
 
-            if cursor.is_none() {
+            if cursor.is_none() || channel_ids.is_empty() {
                 break;
             }
         }
 
-        Ok(all_channels)
+        Ok(channels)
     }
 
     async fn fetch_history_window_all(

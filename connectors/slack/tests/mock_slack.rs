@@ -5,9 +5,9 @@ use axum::{
     routing::{get, post},
 };
 use omni_slack_connector::models::{
-    AuthTestResponse, ChatGetPermalinkResponse, ConversationInfoResponse,
-    ConversationsHistoryResponse, ConversationsListResponse, ConversationsMembersResponse,
-    ResponseMetadata, SlackChannel, SlackMessage, SlackUser, SlackUserProfile, UsersListResponse,
+    AuthTestResponse, ChatGetPermalinkResponse, ConversationsHistoryResponse,
+    ConversationsListResponse, ConversationsMembersResponse, ResponseMetadata, SlackChannel,
+    SlackMessage, SlackUser, SlackUserProfile, UsersListResponse,
 };
 use serde::Deserialize;
 use std::collections::HashMap;
@@ -28,23 +28,35 @@ pub struct MockSlackState {
 
 pub struct MockSlackServer {
     pub base_url: String,
+    pub requests: Arc<std::sync::Mutex<Vec<axum::http::Uri>>>,
     _handle: tokio::task::JoinHandle<()>,
 }
 
 impl MockSlackServer {
     pub async fn start(state: MockSlackState) -> Self {
         let state = Arc::new(state);
+        let requests = Arc::new(std::sync::Mutex::new(Vec::new()));
+        let log = requests.clone();
 
         let app = Router::new()
             .route("/auth.test", post(auth_test))
-            .route("/conversations.list", get(conversations_list))
-            .route("/conversations.info", get(conversations_info))
+            .route("/users.conversations", get(conversations_list))
             .route("/conversations.history", get(conversations_history))
             .route("/conversations.replies", get(conversations_replies))
             .route("/chat.getPermalink", get(chat_get_permalink))
             .route("/users.list", get(users_list))
             .route("/conversations.members", get(conversations_members))
             .route("/conversations.join", post(conversations_join))
+            .fallback(|| async { axum::http::StatusCode::NOT_FOUND })
+            .layer(axum::middleware::from_fn(
+                move |request: axum::extract::Request, next: axum::middleware::Next| {
+                    let log = log.clone();
+                    async move {
+                        log.lock().unwrap().push(request.uri().clone());
+                        next.run(request).await
+                    }
+                },
+            ))
             .with_state(state);
 
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -58,6 +70,7 @@ impl MockSlackServer {
 
         Self {
             base_url: format!("http://{}", addr),
+            requests,
             _handle: handle,
         }
     }
@@ -91,39 +104,6 @@ async fn conversations_list(
         ok: true,
         channels: state.channels.clone(),
         response_metadata: Some(ResponseMetadata { next_cursor: None }),
-        error: None,
-    })
-}
-
-#[derive(Deserialize)]
-struct ConversationInfoParams {
-    channel: String,
-}
-
-async fn conversations_info(
-    State(state): State<Arc<MockSlackState>>,
-    Query(params): Query<ConversationInfoParams>,
-) -> Json<ConversationInfoResponse> {
-    let channel = state
-        .channels
-        .iter()
-        .find(|c| c.id == params.channel)
-        .cloned()
-        .unwrap_or_else(|| SlackChannel {
-            id: params.channel.clone(),
-            name: "unknown".to_string(),
-            is_public: true,
-            is_private: false,
-            is_member: false,
-            num_members: Some(0),
-            is_im: false,
-            is_mpim: false,
-            user: None,
-        });
-
-    Json(ConversationInfoResponse {
-        ok: true,
-        channel,
         error: None,
     })
 }
@@ -293,22 +273,18 @@ pub fn make_test_channels() -> Vec<SlackChannel> {
             name: "general".to_string(),
             is_public: true,
             is_private: false,
-            is_member: true,
-            num_members: Some(10),
+            is_member: None,
             is_im: false,
-            is_mpim: false,
-            user: None,
+            is_mpim: Some(false),
         },
         SlackChannel {
             id: "C002".to_string(),
             name: "engineering".to_string(),
             is_public: true,
             is_private: false,
-            is_member: true,
-            num_members: Some(5),
+            is_member: None,
             is_im: false,
-            is_mpim: false,
-            user: None,
+            is_mpim: Some(false),
         },
     ]
 }

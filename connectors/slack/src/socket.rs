@@ -359,6 +359,13 @@ async fn handle_event(
         return;
     }
 
+    if matches!(
+        payload.pointer("/event/channel_type").and_then(|v| v.as_str()),
+        Some("im" | "mpim")
+    ) {
+        return;
+    }
+
     let channel_id = match payload.pointer("/event/channel").and_then(|v| v.as_str()) {
         Some(id) => id,
         None => {
